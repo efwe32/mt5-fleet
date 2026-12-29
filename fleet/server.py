@@ -554,6 +554,13 @@ def create_app(fleet: Fleet, port: int, on_exit=None, updater=None) -> FastAPI:
     @app.post("/api/settings")
     def save_settings(body: dict):
         s = fleet.store.settings
+        remote_before = (
+            bool(s.get("remote_enabled")),
+            s.get("remote_tunnel_token_enc") or "",
+            str(s.get("remote_fixed_url") or ""),
+            str(s.get("remote_listen_port") or ""),
+            s.get("remote_pass_hash") or "",
+        )
         for k, lo, hi in (("max_lots", 0.01, 1000), ("max_total_lots", 0.01, 10000), ("poll_interval", 0.5, 30),
                           ("deviation", 0, 1000)):
             if k in body and body[k] not in (None, ""):
@@ -648,13 +655,26 @@ def create_app(fleet: Fleet, port: int, on_exit=None, updater=None) -> FastAPI:
             s["remote_enabled"] = on
         s.pop("alert_loss", None)  # v1.4.5 已取消浮亏警报
         fleet.store.first_launch = False
-        # 改令牌/端口后必须先停再建，临时链接与固定链接不要混跑
-        fleet.remote.stop()
+        # 只有远程访问本身的设置变了，才重启远程通道。以前每次保存设置（哪怕只改手数上限）都会停掉通道、
+        # 清掉手机登录：手机页面下一次请求就变成「请先输入远程密码」，看起来像远程页面闪退 / 被踢出去。
+        remote_changed = (
+            bool(s.get("remote_enabled")) != remote_before[0]
+            or (s.get("remote_tunnel_token_enc") or "") != remote_before[1]
+            or str(s.get("remote_fixed_url") or "") != remote_before[2]
+            or str(s.get("remote_listen_port") or "") != remote_before[3]
+            or (s.get("remote_pass_hash") or "") != remote_before[4]
+        )
         fleet.store.save_settings()
-        if s.get("remote_enabled") and fleet.remote.has_password():
-            # 命名隧道时端口可能刚改：尽量用设置里的固定端口（已在启动时绑定；运行中改端口需重启程序才生效）
-            if fleet.remote.port:
-                fleet.remote.open()
+        if remote_changed:
+            # 改令牌/端口后必须先停再建，临时链接与固定链接不要混跑。改密码时 set_password 已经清掉旧登录。
+            fleet.remote.stop(clear_sessions=not bool(s.get("remote_enabled")))
+            if s.get("remote_enabled") and fleet.remote.has_password():
+                # 命名隧道时端口可能刚改：尽量用设置里的固定端口（已在启动时绑定；运行中改端口需重启程序才生效）
+                if fleet.remote.port:
+                    fleet.remote.open()
+        elif s.get("remote_enabled") and fleet.remote.has_password() and fleet.remote.port and not fleet.remote.online:
+            # 远程开着但通道不在线：保存设置时顺手再拉一次（已经在连或已安排重连时 open 不会重复拉起）
+            fleet.remote.open()
         out = {k: v for k, v in s.items() if k not in ("remote_pass_hash", "remote_tunnel_token_enc")}
         out["remote_tunnel_token_set"] = fleet.remote.has_token()
         return out

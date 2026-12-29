@@ -52,6 +52,18 @@ def check_password(password: str, stored: str) -> bool:
         return False
 
 
+def _no_window() -> dict:
+    """Windows：后台（pythonw，没有窗口）拉起 cloudflared 这个命令行程序时，不要弹出黑色窗口。
+    否则远程通道一启动就闪出一个黑框，通道退出时黑框又消失，看起来像「后台闪退」。"""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+RETRY_MIN = 3.0
+RETRY_MAX = 60.0
+
+
 class RemoteGate:
     def __init__(self, store):
         self.store = store
@@ -66,6 +78,10 @@ class RemoteGate:
         self._proc: subprocess.Popen | None = None
         self._stop = False
         self._starting = False
+        self._want = False          # 用户希望远程通道开着：通道进程意外退出时自动重连
+        self._retry_delay = 0.0
+        self._retry_pending = False
+        self._gen = 0               # 每次 stop 加一，作废之前安排的重连
 
     def enabled(self) -> bool:
         return bool(self.store.settings.get("remote_enabled")) and bool(self.store.settings.get("remote_pass_hash"))
@@ -202,19 +218,25 @@ class RemoteGate:
                 self.url = ""
                 self.error = ""
             return
+        self._want = True
         if self._starting or (self._proc and self._proc.poll() is None):
             return
         self._stop = False
         self._starting = True
         threading.Thread(target=self._run, name="remote-tunnel", daemon=True).start()
 
-    def stop(self):
+    def stop(self, clear_sessions: bool = True):
+        """停掉远程通道。clear_sessions=False 用于只重启通道（保存设置、通道重连），手机不用重新输密码。"""
         self._stop = True
+        self._want = False
+        self._gen += 1
+        self._retry_pending = False
         self.online = False
         self.url = ""
         self.mode = "off"
-        with self._lock:
-            self.sessions.clear()
+        if clear_sessions:
+            with self._lock:
+                self.sessions.clear()
         proc = self._proc
         self._proc = None
         if proc and proc.poll() is None:
@@ -229,6 +251,31 @@ class RemoteGate:
                     proc.kill()
                 except Exception:
                     pass
+
+    def _schedule_retry(self, why: str):
+        """通道没连上或意外退出：只要远程访问仍开着，就隔几秒再拉起（间隔 3→6→…→60 秒）。"""
+        if self._stop or not self._want or not self.enabled():
+            return
+        if self._retry_pending:
+            return
+        self._retry_pending = True
+        delay = self._retry_delay or RETRY_MIN
+        self._retry_delay = min(max(delay * 2, RETRY_MIN), RETRY_MAX)
+        gen = self._gen
+        self.error = f"{why} 约 {int(delay)} 秒后自动重连。"
+        print(f"[远程] {why} {int(delay)} 秒后自动重连远程通道", flush=True)
+
+        def _later():
+            time.sleep(delay)
+            if gen != self._gen or self._stop or not self._want or not self.enabled():
+                self._retry_pending = False
+                return
+            self._retry_pending = False
+            self.open()
+        threading.Thread(target=_later, name="remote-retry", daemon=True).start()
+
+    def _mark_online(self):
+        self._retry_delay = 0.0
 
     def _binary(self) -> str:
         name = "cloudflared.exe" if sys.platform == "win32" else "cloudflared"
@@ -262,6 +309,7 @@ class RemoteGate:
             self.url = ""
             self.error = "打不开远程访问：" + str(e)
             self._starting = False
+            self._schedule_retry(self.error)
             return
         if self._stop or not self.enabled():
             self._starting = False
@@ -277,10 +325,12 @@ class RemoteGate:
             cmd = [binary, "tunnel", "--url", f"http://127.0.0.1:{self.port}",
                    "--no-autoupdate", "--protocol", "http2"]
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    **_no_window())
         except Exception as e:
             self.error = "远程通道没有启动：" + str(e)
             self._starting = False
+            self._schedule_retry(self.error)
             return
         self._proc = proc
         if named:
@@ -294,14 +344,19 @@ class RemoteGate:
                 self.url = ""
                 self.error = ""
                 self._starting = False
+                self._mark_online()
                 if proc.stdout:
                     threading.Thread(target=self._drain_named, args=(proc,), daemon=True).start()
                 return
             if not self._stop:
+                code = proc.poll()
                 self.error = ("固定链接隧道没有连上。请检查令牌是否正确、Cloudflare 控制台里"
                               f"「公共服务」是否指向 http://127.0.0.1:{self.port}，以及这台电脑能否上网。")
+                if code is not None:
+                    print(f"[远程] 固定链接隧道进程已退出（代码 {code}）", flush=True)
                 self._starting = False
-                self.stop()
+                self._drop_proc(proc)
+                self._schedule_retry("固定链接隧道没有连上。")
             return
         # 临时隧道：从日志里抓 trycloudflare 地址
         deadline = time.time() + 45
@@ -322,14 +377,33 @@ class RemoteGate:
                 self.online = True
                 self.error = ""
                 self._starting = False
+                self._mark_online()
                 break
         if not self.online and not self._stop:
             self.error = "远程通道没有连上。请确认这台电脑能打开外网后再打开一次。"
             self._starting = False
-            self.stop()
+            self._drop_proc(proc)
+            self._schedule_retry("远程通道没有连上。")
             return
         if proc.stdout:
             threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
+
+    def _drop_proc(self, proc: subprocess.Popen):
+        """结束一个没连上的通道进程，但不改「希望开着」的状态，也不清手机登录。"""
+        if self._proc is proc:
+            self._proc = None
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def _redact(self, text: str) -> str:
         """避免令牌偶然出现在缓冲里被当错误展示。"""
@@ -346,11 +420,13 @@ class RemoteGate:
                         break
         except Exception:
             pass
-        if proc.poll() is not None and not self._stop:
+        if proc.poll() is not None and not self._stop and proc is self._proc:
             self.online = False
             self.url = ""
             if self.enabled():
-                self.error = "固定链接隧道已断开。把开关关掉再打开可以重连。"
+                print(f"[远程] 固定链接隧道进程意外退出（代码 {proc.poll()}）", flush=True)
+                self.error = "固定链接隧道已断开。"
+                self._schedule_retry("固定链接隧道已断开。")
 
     def _drain(self, proc: subprocess.Popen):
         try:
@@ -365,8 +441,10 @@ class RemoteGate:
                         self.online = True
         except Exception:
             pass
-        if proc.poll() is not None and not self._stop:
+        if proc.poll() is not None and not self._stop and proc is self._proc:
             self.online = False
             self.url = ""
             if self.enabled():
-                self.error = "远程通道已断开。把开关关掉再打开可以重连。"
+                print(f"[远程] 远程通道进程意外退出（代码 {proc.poll()}）", flush=True)
+                self.error = "远程通道已断开。"
+                self._schedule_retry("远程通道已断开。")
