@@ -64,6 +64,35 @@ RETRY_MIN = 3.0
 RETRY_MAX = 60.0
 
 
+RATE_LIMIT_RETRY = 300.0
+
+
+def _is_rate_limited(buf: str) -> bool:
+    low = (buf or "").lower()
+    return "status 429" in low or "429 too many" in low or "too many requests" in low
+
+
+def _failure_reason(buf: str) -> str:
+    """把 cloudflared 的失败输出翻译成中文原因。认不出就返回空串，用原来的提示。"""
+    low = (buf or "").lower()
+    if _is_rate_limited(buf):
+        return ("远程通道没有打开：Cloudflare 暂时拒绝分配临时链接（429，申请次数过多被限流）。"
+                "请等几分钟再试，程序也会每隔几分钟自动重试；或在「固定手机链接」里填 Cloudflare 隧道令牌，改用固定链接。")
+    if "provisioning failed" in low or "failed to request quick tunnel" in low:
+        return "远程通道没有打开：Cloudflare 没有分配临时链接。请检查这台电脑能否上网后再保存一次远程访问。"
+    if "no such host" in low or "dial tcp" in low or "connection refused" in low or "i/o timeout" in low:
+        return "远程通道没有打开：连不上 Cloudflare，请检查这台电脑的网络或代理后再保存一次远程访问。"
+    return ""
+
+
+def _tail_for_log(buf: str, n: int = 3) -> str:
+    lines = [x.strip() for x in (buf or "").splitlines() if x.strip()]
+    if not lines:
+        return ""
+    return "（通道输出：" + " | ".join(lines[-n:])[:400] + "）"
+
+
+
 class RemoteGate:
     def __init__(self, store):
         self.store = store
@@ -252,14 +281,17 @@ class RemoteGate:
                 except Exception:
                     pass
 
-    def _schedule_retry(self, why: str):
-        """通道没连上或意外退出：只要远程访问仍开着，就隔几秒再拉起（间隔 3→6→…→60 秒）。"""
+    def _schedule_retry(self, why: str, slow: bool = False):
+        """通道没连上或意外退出：只要远程访问仍开着，就隔几秒再拉起（间隔 3→6→…→60 秒）。
+        slow=True（Cloudflare 限流 429）时至少等 5 分钟，频繁重试只会让限流更久。"""
         if self._stop or not self._want or not self.enabled():
             return
         if self._retry_pending:
             return
         self._retry_pending = True
         delay = self._retry_delay or RETRY_MIN
+        if slow:
+            delay = max(delay, RATE_LIMIT_RETRY)
         self._retry_delay = min(max(delay * 2, RETRY_MIN), RETRY_MAX)
         gen = self._gen
         self.error = f"{why} 约 {int(delay)} 秒后自动重连。"
@@ -380,10 +412,18 @@ class RemoteGate:
                 self._mark_online()
                 break
         if not self.online and not self._stop:
-            self.error = "远程通道没有连上。请确认这台电脑能打开外网后再打开一次。"
+            # 进程已经退出时，把剩下的输出读完，才能知道失败原因（例如 Cloudflare 返回 429 限流）
+            try:
+                if proc.poll() is not None and proc.stdout:
+                    buf += proc.stdout.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            reason = _failure_reason(buf)
+            self.error = reason or "远程通道没有连上。请确认这台电脑能打开外网后再打开一次。"
+            print("[远程] " + self.error + _tail_for_log(buf), flush=True)
             self._starting = False
             self._drop_proc(proc)
-            self._schedule_retry("远程通道没有连上。")
+            self._schedule_retry(self.error, slow=_is_rate_limited(buf))
             return
         if proc.stdout:
             threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
